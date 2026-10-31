@@ -166,12 +166,18 @@ test("alpha current-model routing keeps official model and ignores configured ga
 	assert.equal(out.requests[0].body.model, "gpt-5.6-luna");
 });
 
-test("alpha does not weaken custom-baseURL credential or current-model guards", async (t) => {
-	for (const current of [false, true]) {
-		const out = await runScenario(t, { current, registry: true, model: { baseUrl: "https://gateway.invalid/v1" } });
-		assert.deepEqual(out.requests, []);
-		assert.match(out.error, current ? /not eligible/ : /custom baseUrl/);
-	}
+test("alpha retains the independent-provider custom-baseURL credential guard", async (t) => {
+	const out = await runScenario(t, { registry: true, model: { baseUrl: "https://gateway.invalid/v1" } });
+	assert.deepEqual(out.requests, []);
+	assert.match(out.error, /custom baseUrl/);
+});
+
+test("alpha current-model search keeps custom HTTPS endpoints and credentials together", async (t) => {
+	const out = await runScenario(t, { current: true, model: { baseUrl: "https://gateway.invalid/v1" } });
+	assert.equal(out.error, undefined);
+	assert.equal(out.requests[0].url, "https://gateway.invalid/v1/alpha/search");
+	assert.equal(out.requests[0].body.model, "gpt-5.6-luna");
+	assert.equal(out.requests[0].headers.authorization, "Bearer registry-test-key");
 });
 
 for (const value of ["true", 1, null, {}]) {
@@ -533,8 +539,8 @@ test("explicit endpoint keeps existing Codex selection when provider URL switch 
 	assert.equal(out.requests[0].url, "https://chatgpt.com/backend-api/codex/alpha/search");
 });
 
-test("provider URL reuse does not broaden current-model eligibility", async (t) => {
-	const rejected = await runScenario(t, { current: true, model: { baseUrl: "https://gateway.example/v1" }, config: { openaiUseProviderBaseUrl: true } });
+test("provider URL reuse does not bypass the current-model HTTPS requirement", async (t) => {
+	const rejected = await runScenario(t, { current: true, model: { baseUrl: "http://gateway.example/v1" }, config: { openaiUseProviderBaseUrl: true } });
 	assert.deepEqual(rejected.requests, []);
 	assert.match(rejected.error, /not eligible/);
 	const official = await runScenario(t, { current: true, config: { openaiUseProviderBaseUrl: true } });

@@ -79,10 +79,8 @@ function resolveCurrentModelSearchTarget(model: CurrentModel): CurrentModelSearc
 	const url = new URL(model.baseUrl);
 	if (url.protocol !== "https:") throw new Error("Current model base URL must use HTTPS");
 
-	if (model.provider === "openai" && model.api === "openai-responses" && url.hostname.toLowerCase() === "api.openai.com") {
-		const pathname = url.pathname.replace(/\/+$/u, "");
-		url.pathname = `${pathname}/responses`;
-		return { responsesUrl: url.toString(), useCodexEndpoint: false };
+	if (model.api === "openai-responses") {
+		return { responsesUrl: resolveProviderResponsesUrl(url.toString(), false), useCodexEndpoint: false };
 	}
 
 	if (
@@ -99,7 +97,7 @@ function resolveCurrentModelSearchTarget(model: CurrentModel): CurrentModelSearc
 		return { responsesUrl: url.toString(), useCodexEndpoint: false };
 	}
 
-	throw new Error("Current model is not backed by an official OpenAI or Azure Responses endpoint");
+	throw new Error("Current model is not backed by an OpenAI-compatible or Azure Responses endpoint");
 }
 
 // The active model draws on a ChatGPT subscription: openai-codex, or openai signed in

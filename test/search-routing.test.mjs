@@ -367,7 +367,7 @@ test("current-model routing uses the official OpenAI model, auth, headers, and e
 	assert.equal(output.captured.headers["x-current-model"], "yes");
 });
 
-test("non-official and non-GPT current models skip automatic Hosted Search", async () => {
+test("insecure and non-GPT current models skip automatic Hosted Search", async () => {
 	const home = await createConfig({
 		searchRouting: { providers: ["openai", "tavily"], useCurrentModel: true, fallbackOn: ["unsupported", "network"] },
 	});
@@ -380,7 +380,7 @@ test("non-official and non-GPT current models skip automatic Hosted Search", asy
 			throw new Error("Hosted OpenAI must not run: " + target);
 		};
 		const models = [
-			{ provider: "openai", api: "openai-responses", id: "gpt-5.6-sol", baseUrl: "https://ai.feei.cn/v1" },
+			{ provider: "openai", api: "openai-responses", id: "gpt-5.6-sol", baseUrl: "http://ai.feei.cn/v1" },
 			{ provider: "openai", api: "openai-responses", id: "grok-4.6", baseUrl: "https://api.openai.com/v1" },
 		];
 		const { search } = await import(${JSON.stringify(searchModuleUrl)});
@@ -691,7 +691,7 @@ test("Curator auto default follows the same current-model Hosted Search eligibil
 	`, { PI_CODING_AGENT_DIR: home });
 
 	assert.equal(child.status, 0, child.stderr);
-	assert.deepEqual(JSON.parse(child.stdout.trim()), { official: "openai", proxy: "tavily" });
+	assert.deepEqual(JSON.parse(child.stdout.trim()), { official: "openai", proxy: "openai" });
 });
 
 test("a default provider array falls back to searchRouting only when every array provider fails", async () => {
