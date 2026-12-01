@@ -258,6 +258,10 @@ export function trimErrorText(text: string): string {
 	return text.replace(/\s+/g, " ").trim().slice(0, 200);
 }
 
+// Fit frames in 2000×2000 like Pi's tool-result images, so answer mode, which sends frames to another
+// model without that resize, never uploads full 4K frames. Smaller frames are not enlarged.
+export const FRAME_SCALE_FILTER = "scale=w='min(2000,iw)':h='min(2000,ih)':force_original_aspect_ratio=decrease";
+
 export function mapFfmpegError(err: unknown): string {
 	const { code, stderr, message } = readExecError(err);
 	if (code === "ENOENT") return "ffmpeg is not installed. Install with: brew install ffmpeg";
@@ -292,7 +296,15 @@ export function normalizeProxyUrl(value: unknown, source: string): string | null
 	if (!parsed.hostname) throw new Error(`${source} must include a proxy host: ${trimmed}`);
 	parsed.hash = "";
 	parsed.search = "";
-	return parsed.toString();
+	const serialized = parsed.toString();
+	// WHATWG URL drops default ports, but curl defaults proxy URLs to 1080.
+	// Keep HTTP(S) defaults explicit, including credentials and IPv6 hosts.
+	if (!parsed.port && (parsed.protocol === "http:" || parsed.protocol === "https:")) {
+		const authorityEnd = serialized.indexOf("/", parsed.protocol.length + 2);
+		const port = parsed.protocol === "https:" ? 443 : 80;
+		return `${serialized.slice(0, authorityEnd)}:${port}${serialized.slice(authorityEnd)}`;
+	}
+	return serialized;
 }
 
 function redactProxyUrl(value: string): string {
@@ -302,8 +314,8 @@ function redactProxyUrl(value: string): string {
 	return parsed.toString();
 }
 
-export function loadConfiguredProxy(): string | null {
-	let configured: unknown;
+function loadProxyConfig(): { proxy: string | null; locked: boolean } {
+	let config: { proxy?: unknown; lockProxy?: unknown } = {};
 	const path = getWebSearchConfigPath();
 	if (existsSync(path)) {
 		let raw: unknown;
@@ -313,20 +325,30 @@ export function loadConfiguredProxy(): string | null {
 			const message = err instanceof Error ? err.message : String(err);
 			throw new Error(`Failed to load proxy config from ${path}: ${message}`);
 		}
-		if (raw && typeof raw === "object" && !Array.isArray(raw)) configured = (raw as { proxy?: unknown }).proxy;
+		if (raw && typeof raw === "object" && !Array.isArray(raw)) config = raw as typeof config;
 	}
-	if (configured === undefined) return null;
-	return normalizeProxyUrl(configured, `proxy in ${getWebSearchConfigPath()}`);
+	if (config.lockProxy !== undefined && typeof config.lockProxy !== "boolean") throw new Error(`lockProxy in ${path} must be true or false`);
+	const locked = config.lockProxy === true;
+	const proxy = config.proxy === undefined ? null : normalizeProxyUrl(config.proxy, `proxy in ${path}`);
+	if (locked && proxy === null) throw new Error(`lockProxy is set in ${path} but no proxy is configured there; set proxy or remove lockProxy`);
+	return { proxy, locked };
+}
+
+export function loadConfiguredProxy(): string | null {
+	return loadProxyConfig().proxy;
 }
 
 export function runWithProxy<T>(proxy: string | undefined, fn: () => T): T {
+	const { proxy: configured, locked } = loadProxyConfig();
 	if (proxy === undefined) {
-		const configured = loadConfiguredProxy();
 		if (configured === null) return fn();
 		installGlobalProxyFetch();
 		return proxyStorage.run(configured, fn);
 	}
 	const normalized = normalizeProxyUrl(proxy, "proxy");
+	if (locked && normalized !== configured) {
+		throw new Error(`proxy argument rejected: lockProxy is set in ${getWebSearchConfigPath()}; omit proxy to use the configured proxy`);
+	}
 	if (normalized !== null) installGlobalProxyFetch();
 	return proxyStorage.run(normalized, fn);
 }
@@ -388,7 +410,8 @@ export function installGlobalProxyFetch(): void {
 	const nativeFetch = current;
 	const wrapped: ProxiedFetch = (async (input: RequestInfo | URL, init?: ProxiedRequestInit) => {
 		// Prefer caller-attached __proxy (survives pLimit context loss) over AsyncLocalStorage.
-		const proxy = init?.__proxy ?? getActiveProxy();
+		// Unlike the scoped value, an attached proxy has not necessarily been normalized.
+		const proxy = init?.__proxy !== undefined ? normalizeProxyUrl(init.__proxy, "proxy") : getActiveProxy();
 		if (!proxy) return nativeFetch(input, init);
 		let url: URL | null = null;
 		try {
@@ -428,7 +451,7 @@ export function createCurlFetch(
 		const url = new URL(input instanceof Request ? input.url : input);
 		let proxy: string | null;
 		if (init?.__proxy !== undefined || hasScopedProxyDecision()) {
-			const chosen = init?.__proxy ?? getActiveProxy();
+			const chosen = init?.__proxy !== undefined ? normalizeProxyUrl(init.__proxy, "proxy") : getActiveProxy();
 			proxy = chosen && !isProxyBypassedUrl(url) ? chosen : null;
 		} else {
 			proxy = envProxy(url);
@@ -474,7 +497,7 @@ class CurlTransportError extends Error {}
 interface CurlTransport {
 	/** Executable and any leading arguments, e.g. ["curl"] or ["curl-impersonate", "--impersonate", "chrome146"]. */
 	command: readonly string[];
-	/** Proxy passed with -x, or null to connect directly. */
+	/** Proxy written to curl's -K config file (never argv), or null to connect directly. */
 	proxy: string | null;
 	/** Error message when the executable is missing; defaults to the proxy transport's message. */
 	notFound?: string;
@@ -527,6 +550,8 @@ async function fetchViaCurlOnce(url: URL, init: RequestInit, { command, proxy, n
 	const headerFile = join(dir, "headers");
 	const bodyFile = join(dir, "body");
 	const requestBodyFile = join(dir, "request-body");
+	const requestHeaderFile = join(dir, "request-headers");
+	const proxyConfigFile = join(dir, "proxy");
 
 	const args: string[] = [
 		"--silent",
@@ -537,8 +562,10 @@ async function fetchViaCurlOnce(url: URL, init: RequestInit, { command, proxy, n
 		// URLs are validated as written, so curl must send [ ] { } literally instead of expanding them into other URLs.
 		"--globoff",
 		"--connect-timeout", "20",
-		// An empty proxy also stops curl from using proxy environment variables, which Node's fetch ignores.
-		"-x", proxy ?? "",
+		// The proxy URL can hold a password, so it goes through a config file in the private dir, never argv,
+		// which other processes can read. An empty proxy also stops curl from using proxy environment variables,
+		// which Node's fetch ignores.
+		"-K", proxyConfigFile,
 		// The caller already chose the proxy; curl must not send a host direct because of its own NO_PROXY reading.
 		...(proxy ? ["--noproxy", ""] : []),
 		"-D", headerFile,
@@ -550,32 +577,40 @@ async function fetchViaCurlOnce(url: URL, init: RequestInit, { command, proxy, n
 	else if (method !== "GET") args.push("-X", method);
 	if (maxBytes !== undefined) args.push("--max-filesize", String(maxBytes));
 
+	// Header values (cookies, API keys) go through a file in the private dir, never argv, which other processes can read.
+	const headerLines: string[] = [];
 	for (const [name, value] of headers.entries()) {
 		if (value === "") continue;
-		args.push("-H", `${name}: ${value}`);
+		headerLines.push(`${name}: ${value}`);
 	}
 
 	const body = init.body;
+	let requestBody: Buffer | undefined;
 	if (body !== undefined && body !== null) {
-		let buffer: Buffer;
-		if (typeof body === "string") buffer = Buffer.from(body, "utf-8");
-		else if (body instanceof URLSearchParams) buffer = Buffer.from(body.toString(), "utf-8");
-		else if (body instanceof ArrayBuffer) buffer = Buffer.from(body);
-		else if (ArrayBuffer.isView(body)) buffer = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+		if (typeof body === "string") requestBody = Buffer.from(body, "utf-8");
+		else if (body instanceof URLSearchParams) requestBody = Buffer.from(body.toString(), "utf-8");
+		else if (body instanceof ArrayBuffer) requestBody = Buffer.from(body);
+		else if (ArrayBuffer.isView(body)) requestBody = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
 		else throw new Error(`Unsupported request body type for proxy fetch: ${typeof body}`);
-		await writeFile(requestBodyFile, buffer);
 		args.push("--data-binary", `@${requestBodyFile}`);
 		if (method === "GET") args.unshift("-X", "GET");
 	} else if ((method === "POST" || method === "PUT") && !headers.has("content-length")) {
 		// Native fetch sends a zero length for a bodyless POST/PUT; some origins answer 411 without it.
-		args.push("-H", "Content-Length: 0");
+		headerLines.push("Content-Length: 0");
 	}
+	if (headerLines.length > 0) args.push("-H", `@${requestHeaderFile}`);
 
 	args.push(url.toString());
 
 	const signal = init.signal ?? null;
 	let stdout: string;
 	try {
+		// Written inside the try so a failed or partial write still removes the dir and any secrets in it.
+		if (requestBody) await writeFile(requestBodyFile, requestBody, { mode: 0o600 });
+		// Escaping newlines keeps a malformed proxy value from adding other curl options to the file.
+		const quotedProxy = (proxy ?? "").replace(/[\\"]/g, "\\$&").replace(/\n/g, "\\n").replace(/\r/g, "\\r");
+		await writeFile(proxyConfigFile, `proxy = "${quotedProxy}"\n`, { mode: 0o600 });
+		if (headerLines.length > 0) await writeFile(requestHeaderFile, `${headerLines.join("\n")}\n`, { mode: 0o600 });
 		stdout = await new Promise<string>((resolve, reject) => {
 			if (signal?.aborted) {
 				reject(new DOMException("The operation was aborted.", "AbortError"));

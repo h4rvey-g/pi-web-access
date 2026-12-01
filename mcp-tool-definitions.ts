@@ -6,7 +6,7 @@
 
 import { Type, type TSchema } from "typebox";
 import { Value } from "typebox/value";
-import { RESOLVED_SEARCH_PROVIDERS } from "./gemini-search.ts";
+import { getCustomSearchProviderNames, RESOLVED_SEARCH_PROVIDERS, removedSearchProviderMessage } from "./gemini-search.ts";
 
 function stringEnum(values: readonly string[], description?: string) {
 	return Type.Unsafe<string>({ type: "string", enum: [...values], ...(description && { description }) });
@@ -24,17 +24,27 @@ const providerSchema = Type.Union([
 const PROVIDER_CHOICES = `Use auto, all, or one or more of: ${MCP_SEARCH_PROVIDERS.join(", ")}.`;
 
 function providerProblem(value: unknown): string | undefined {
-	const invalid = typeof value === "string"
+	const unlisted = typeof value === "string"
 		? (value === "auto" || value === "all" || MCP_SEARCH_PROVIDERS.includes(value as never) ? [] : [value])
 		: Array.isArray(value) ? value.filter((name) => !MCP_SEARCH_PROVIDERS.includes(name)) : [];
+	if (unlisted.length === 0) return undefined;
+	let custom: readonly string[];
+	try {
+		custom = getCustomSearchProviderNames();
+	} catch {
+		return undefined; // The core reports the same configuration error.
+	}
+	const invalid = unlisted.filter((name) => !custom.includes(name));
 	if (invalid.length === 0) return undefined;
-	return `/provider: unknown provider ${invalid.map((name) => JSON.stringify(name)).join(", ")}. ${PROVIDER_CHOICES}`;
+	const removed = invalid.map((name) => removedSearchProviderMessage(name)).find(Boolean);
+	if (removed) return `/provider: ${removed}`;
+	return `/provider: unknown provider ${invalid.map((name) => JSON.stringify(name)).join(", ")}. ${PROVIDER_CHOICES}${custom.length > 0 ? ` Custom: ${custom.join(", ")}.` : ""}`;
 }
 
 const recencySchema = stringEnum(["day", "week", "month", "year"]);
 const domainFilterSchema = Type.Array(Type.String(), { description: "Prefix - to exclude" });
 const numResultsSchema = Type.Integer({ minimum: 1, maximum: 20, description: "Default 5" });
-const proxySchema = Type.String({ description: "http(s) or socks proxy URL; \"\" forces direct" });
+const proxySchema = Type.String({ description: "Proxy URL; omit by default; \"\" forces direct" });
 // Page fetches write a page cache and clone GitHub URLs into a temp directory,
 // including the fetches behind includeContent and fetchContent.
 const fetchingAnnotations = { readOnlyHint: false, destructiveHint: false, openWorldHint: true };
@@ -53,6 +63,7 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
 		inputSchema: Type.Object({
 			query: Type.Optional(Type.String()),
 			queries: Type.Optional(Type.Array(Type.String(), { description: "Run concurrently; vary the angle" })),
+			objective: Type.Optional(Type.String({ maxLength: 4096, description: "Goal; Exa API, Parallel" })),
 			numResults: Type.Optional(numResultsSchema),
 			includeContent: Type.Optional(Type.Boolean({ description: "Also fetch full page content" })),
 			recencyFilter: Type.Optional(recencySchema),
@@ -69,7 +80,7 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
 		inputSchema: Type.Object({
 			url: Type.Optional(Type.String()),
 			urls: Type.Optional(Type.Array(Type.String())),
-			mode: Type.Optional(stringEnum(["readable", "raw"], "readable (default): extract readable content as markdown; raw: return the exact textual body using direct HTTP only")),
+			mode: Type.Optional(stringEnum(["readable", "raw"], "readable (default): main text as markdown; raw: exact text body, direct HTTP only; no forceClone")),
 			forceClone: Type.Optional(Type.Boolean({ description: "Clone GitHub repos over the size limit" })),
 			proxy: Type.Optional(proxySchema),
 		}, { additionalProperties: false }),

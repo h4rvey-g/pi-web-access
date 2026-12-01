@@ -8,7 +8,6 @@ import { test } from "node:test";
 const providers = [
 	["anysearch", "anysearch", "searchWithAnySearch", "https://api.anysearch.com/v1/search", "Authorization"],
 	["bocha", "bocha", "searchWithBocha", "https://api.bochaai.com/v1/web-search", "Authorization"],
-	["brightdata", "brightdata", "searchWithBrightData", "https://api.brightdata.com/request", "Authorization"],
 	["brightdata-unlocker", "brightdata", "extractWithBrightDataUnlocker", "https://api.brightdata.com/request", "Authorization"],
 	["ceramic", "ceramic", "searchWithCeramic", "https://api.ceramic.ai/search", "Authorization"],
 	["deepseek", "deepseek", "searchWithDeepSeek", "https://api.deepseek.com/v1/tools/search", "Authorization",
@@ -25,17 +24,10 @@ const providers = [
 		["askPerplexity", "https://api.perplexity.ai/chat/completions"]],
 	["querit", "querit", "searchWithQuerit", "https://api.querit.ai/v1/search", "Authorization",
 		["extractWithQuerit", "https://api.querit.ai/v1/contents"]],
-	["search1api", "search1api", "searchWithSearch1API", "https://api.search1api.com/search", "Authorization",
-		["extractWithSearch1API", "https://api.search1api.com/crawl"]],
-	["searchapi", "searchapi", "searchWithSearchApi", "https://www.searchapi.io/api/v1/search", "Authorization"],
 	["searchinfinity", "searchinfinity", "searchWithSearchinfinity", "https://torchlight.byteintlapi.com/search_api/web_search", "Authorization"],
-	["serpbase", "serpbase", "searchWithSerpBase", "https://api.serpbase.dev/google/search", null],
-	["serpdive", "serpdive", "searchWithSerpdive", "https://api.serpdive.com/v1/search", "Authorization"],
-	["serply", "serply", "searchWithSerply", "https://api.serply.io/v1/search", "X-Api-Key"],
 	["tabstack", "tabstack", "searchWithTabstack", "https://api.tabstack.ai/v1/research", "Authorization",
 		["extractWithTabstack", "https://api.tabstack.ai/v1/extract/markdown"]],
 	["valyu", "valyu", "searchWithValyu", "https://api.valyu.ai/v1/search", "x-api-key"],
-	["xcrawl", "xcrawl", "searchWithXCrawl", "https://run.xcrawl.com/v1/serp", "Authorization"],
 	["you", "you", "searchWithYou", "https://ydc-index.io/v1/search", "X-API-Key"],
 ].map(([file, stem, name, url, header, extra]) => ({
 	file, stem, header, methods: [[name, url], ...(extra ? [extra] : [])],
@@ -49,7 +41,6 @@ async function runFixture(t, provider, script, config = {}) {
 	const credential = ({ jinaSearch: "jina", mistralSearch: "mistral" })[provider.stem] ?? provider.stem;
 	await writeFile(join(home, "web-search.json"), JSON.stringify({
 		[credential + "ApiKey"]: "gateway-test-key",
-		brightdataSerpZone: "serp_zone",
 		brightdataUnlockerZone: "unlocker_zone",
 		...config,
 	}));
