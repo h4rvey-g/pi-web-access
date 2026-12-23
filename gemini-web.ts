@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { detectBrowserProfiles, getLastGoogleCookieDiagnostic, getLastGoogleCookieDiagnosticDetails, type BrowserCookieDiagnosticDetails, type CookieMap, getGoogleCookies } from "./chrome-cookies.ts";
 import { getBrowserCookieSelection, isBrowserCookieAccessAllowed, normalizeChromeProfile, type BrowserCookieConsent } from "./gemini-web-config.ts";
-import { getWebSearchConfigPath } from "./utils.ts";
+import { BROWSER_USER_AGENT, getWebSearchConfigPath } from "./utils.ts";
 
 const GEMINI_APP_URL = "https://gemini.google.com/app";
 const GEMINI_STREAM_GENERATE_URL =
@@ -11,9 +11,6 @@ const GEMINI_UPLOAD_URL = "https://content-push.googleapis.com/upload";
 const GEMINI_UPLOAD_PUSH_ID = "feeds/mcudyrk2a4khkz";
 const GOOGLE_LIST_ACCOUNTS_URL =
 	"https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&laf=b64bin&json=standard";
-
-const USER_AGENT =
-	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 const MODEL_HEADER_NAME = "x-goog-ext-525001261-jspb";
 export const DEFAULT_GEMINI_WEB_MODEL = "gemini-3.1-pro";
@@ -216,6 +213,20 @@ interface GeminiWebResult {
 	errorMessage?: string;
 }
 
+// Gemini Web error responses that arrive as a 200 opening with this boilerplate
+// text instead of an HTTP error. Matched only at the start, so a real answer
+// that quotes the sentence is not mistaken for an error.
+const GEMINI_WEB_ERROR_BOILERPLATE = [
+	"I seem to be encountering an error",
+	"I'm having a hard time fulfilling your request",
+	"I encountered an error doing what you asked",
+];
+
+function isErrorBoilerplate(text: string): boolean {
+	const reply = text.trimStart();
+	return GEMINI_WEB_ERROR_BOILERPLATE.some((pattern) => reply.startsWith(pattern));
+}
+
 async function runGeminiWebOnce(
 	prompt: string,
 	cookieMap: CookieMap,
@@ -226,7 +237,16 @@ async function runGeminiWebOnce(
 ): Promise<GeminiWebResult> {
 	const effectiveSignal = withTimeout(signal, timeoutMs);
 	const cookieHeader = buildCookieHeader(cookieMap);
-	const accessToken = await fetchAccessToken(cookieHeader, effectiveSignal);
+	// Why the signed-in attempt was given up, kept so a failed anonymous retry
+	// still tells the operator their session was rejected.
+	let signedInFailure: string | undefined;
+	let accessToken: string | undefined;
+	try {
+		accessToken = await fetchAccessToken(cookieHeader, effectiveSignal);
+	} catch (err) {
+		if (effectiveSignal.aborted) throw err;
+		signedInFailure = err instanceof Error ? err.message : String(err);
+	}
 
 	const uploaded: Array<{ id: string; name: string }> = [];
 	if (files) {
@@ -236,35 +256,66 @@ async function runGeminiWebOnce(
 	}
 
 	const fReq = buildFReqPayload(prompt, uploaded);
-	const params = new URLSearchParams();
-	params.set("at", accessToken);
-	params.set("f.req", fReq);
-
-	const res = await (await resolveGeminiFetch())(GEMINI_STREAM_GENERATE_URL, {
-		method: "POST",
-		redirect: "error",
-		headers: {
+	const send = async (token: string | undefined) => {
+		const params = new URLSearchParams();
+		if (token) params.set("at", token);
+		params.set("f.req", fReq);
+		const headers: Record<string, string> = {
 			"content-type": "application/x-www-form-urlencoded;charset=utf-8",
 			host: "gemini.google.com",
 			origin: "https://gemini.google.com",
 			referer: "https://gemini.google.com/",
 			"x-same-domain": "1",
-			"user-agent": USER_AGENT,
-			cookie: cookieHeader,
+			"user-agent": BROWSER_USER_AGENT,
 			[MODEL_HEADER_NAME]: MODEL_HEADERS[model],
-		},
-		body: params.toString(),
-		signal: effectiveSignal,
-	});
+		};
+		if (token) headers.cookie = cookieHeader;
+		const res = await (await resolveGeminiFetch())(GEMINI_STREAM_GENERATE_URL, {
+			method: "POST",
+			redirect: "error",
+			headers,
+			body: params.toString(),
+			signal: effectiveSignal,
+		});
+		return readStreamGenerateResult(res.status, res.ok, await res.text());
+	};
 
-	const rawText = await res.text();
-
-	if (!res.ok) {
-		return { text: "", errorMessage: `Gemini request failed: ${res.status}` };
+	// Since the 2026-12-10 Gemini app rewrite a rejected session can come back
+	// as an HTTP error or as a 200 carrying Gemini's error text. StreamGenerate
+	// still answers without a session, so the same request is retried
+	// anonymously to the same host; nothing else leaves the machine.
+	if (accessToken) {
+		const signedIn = await send(accessToken);
+		if (!signedIn.errorMessage) return signedIn;
+		signedInFailure = signedIn.errorMessage;
 	}
 
+	const rejectedFirst = ` (the signed-in request was rejected first: ${signedInFailure})`;
+	let anonymous: GeminiWebResult;
 	try {
-		return parseStreamGenerateResponse(rawText);
+		anonymous = await send(undefined);
+	} catch (err) {
+		// A caller abort surfaces unchanged. Other failures keep their type, name
+		// and message start (abort and timeout checks read those) and gain the
+		// signed-in detail.
+		if (signal?.aborted || !(err instanceof Error || err instanceof DOMException)) throw err;
+		if (err instanceof DOMException) throw new DOMException(err.message + rejectedFirst, err.name);
+		const wrapped = new Error(err.message + rejectedFirst, { cause: err });
+		wrapped.name = err.name;
+		throw wrapped;
+	}
+	if (anonymous.errorMessage) anonymous.errorMessage += rejectedFirst;
+	return anonymous;
+}
+
+function readStreamGenerateResult(status: number, ok: boolean, rawText: string): GeminiWebResult {
+	if (!ok) {
+		return { text: "", errorMessage: `Gemini request failed: ${status}` };
+	}
+
+	let parsed: GeminiWebResult;
+	try {
+		parsed = parseStreamGenerateResponse(rawText);
 	} catch (err) {
 		let errorCode: number | undefined;
 		try {
@@ -278,6 +329,15 @@ async function runGeminiWebOnce(
 			errorMessage: err instanceof Error ? err.message : String(err),
 		};
 	}
+
+	if (isErrorBoilerplate(parsed.text)) {
+		return {
+			text: "",
+			errorMessage: "Gemini Web returned an invalid response: the request ended in Gemini's generic error text.",
+		};
+	}
+
+	return parsed;
 }
 
 async function fetchAccessToken(
@@ -304,7 +364,7 @@ async function fetchWithCookieRedirects(
 	const allowedOrigin = new URL(url).origin;
 	for (let i = 0; i <= maxRedirects; i++) {
 		const res = await (await resolveGeminiFetch())(current, {
-			headers: { "user-agent": USER_AGENT, cookie: cookieHeader },
+			headers: { "user-agent": BROWSER_USER_AGENT, cookie: cookieHeader },
 			redirect: "manual",
 			signal,
 		});
@@ -419,7 +479,7 @@ async function uploadFile(
 		headers: {
 			"content-type": `multipart/form-data; boundary=${boundary}`,
 			"push-id": GEMINI_UPLOAD_PUSH_ID,
-			"user-agent": USER_AGENT,
+			"user-agent": BROWSER_USER_AGENT,
 			cookie: cookieHeader,
 		},
 		body,

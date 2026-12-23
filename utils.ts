@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
+import type { RecencyFilter } from "./source-check.ts";
 
 let cachedWebSearchConfigDir: string | undefined;
 
@@ -257,6 +258,26 @@ export function isTimeoutError(err: unknown): boolean {
 export function trimErrorText(text: string): string {
 	return text.replace(/\s+/g, " ").trim().slice(0, 200);
 }
+
+// The single source of the 1/7/30/365 policy: how far back each recencyFilter step reaches.
+// Providers format the cutoff their own way (full ISO timestamp, date-only, query clause, or day
+// count), so only the offset is shared.
+const RECENCY_OFFSET_DAYS: Record<RecencyFilter, number> = { day: 1, week: 7, month: 30, year: 365 };
+
+/** Days behind `now` that a recencyFilter step reaches back. */
+export function recencyOffsetDays(filter: RecencyFilter): number {
+	return RECENCY_OFFSET_DAYS[filter];
+}
+
+/** The instant a recencyFilter step starts from, relative to the current time. */
+export function recencyCutoff(filter: RecencyFilter): Date {
+	return new Date(Date.now() - RECENCY_OFFSET_DAYS[filter] * 86_400_000);
+}
+
+// For sites that bot-check anything that doesn't look like a browser (Gemini Web, DuckDuckGo's
+// HTML search answers a self-identifying or empty User-Agent with its bot check on the first request).
+export const BROWSER_USER_AGENT =
+	"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 // Fit frames in 2000×2000 like Pi's tool-result images, so answer mode, which sends frames to another
 // model without that resize, never uploads full 4K frames. Smaller frames are not enlarged.

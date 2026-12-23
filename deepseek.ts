@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { activityMonitor } from "./activity.ts";
 import { normalizeDomain } from "./domain-filter-normalization.ts";
 import type { ExtractedContent, ExtractOptions } from "./extract.ts";
@@ -7,7 +8,7 @@ import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { hasCredentialSource, redactCredential, resolveCredential } from "./credential-source.ts";
 import { loadFetchContentDomainPolicy, loadSsrfConfig, validateRemoteUrl } from "./ssrf-protection.ts";
-import { fetchWithCredentialRedirects, getWebSearchConfigPath, resolveProviderApiUrl } from "./utils.ts";
+import { fetchWithCredentialRedirects, getWebSearchConfigPath, recencyCutoff, resolveProviderApiUrl } from "./utils.ts";
 
 const DEEPSEEK_SEARCH_URL = "https://api.deepseek.com/v1/tools/search";
 const DEEPSEEK_FETCH_URL = "https://api.deepseek.com/v1/tools/fetch";
@@ -18,17 +19,15 @@ const FETCH_TIMEOUT_MS = 60_000;
 const MAX_QUERY_CHARS = 128;
 // `summary` is documented as 600-800 characters and written for models; keep it whole.
 const MAX_SNIPPET_CHARS = 800;
-const RECENCY_DAYS: Record<NonNullable<SearchOptions["recencyFilter"]>, number> = {
-	day: 1,
-	week: 7,
-	month: 30,
-	year: 365,
-};
 
 interface WebSearchConfig {
 	deepseekBaseUrl?: unknown;
 	deepseekApiKey?: unknown;
 }
+
+export type PiProviderRegistry = Pick<ModelRegistry, "getProviderAuth" | "getAll">;
+
+const DEEPSEEK_ORIGIN = new URL(DEEPSEEK_SEARCH_URL).origin;
 
 interface DeepSeekResult {
 	title?: unknown;
@@ -65,8 +64,33 @@ function loadConfig(): WebSearchConfig {
 	return cachedConfig;
 }
 
-async function requireApiKey(signal?: AbortSignal): Promise<string> {
-	const apiKey = await resolveCredential({
+/**
+ * Resolve auth from pi's model registry first, so a DeepSeek sign-in pays for
+ * its own searches and no api key has to be configured at all. Mirrors how the
+ * xAI backend picks up a pi sign-in. The pi key is used only when both pi and
+ * this provider talk to api.deepseek.com: a `deepseekBaseUrl` proxy keeps its
+ * own key, and a key pi sends to another endpoint belongs to that endpoint.
+ * Pi also resolves DEEPSEEK_API_KEY itself (reported with that env var name as
+ * `source`, a /login key as "stored credential"); that is not a sign-in, so it
+ * falls through to resolveCredential, where an explicit `deepseekApiKey` wins.
+ */
+async function resolvePiApiKey(registry: PiProviderRegistry | undefined): Promise<string | undefined> {
+	if (!registry || typeof registry.getProviderAuth !== "function") return undefined;
+	try {
+		if (new URL(resolveProviderApiUrl("deepseek", DEEPSEEK_SEARCH_URL, loadConfig().deepseekBaseUrl)).origin !== DEEPSEEK_ORIGIN) return undefined;
+		if (registry.getAll().some(model => model.provider === "deepseek" && model.baseUrl && new URL(model.baseUrl).origin !== DEEPSEEK_ORIGIN)) return undefined;
+		const resolved = await registry.getProviderAuth("deepseek");
+		if (resolved?.source === "DEEPSEEK_API_KEY") return undefined;
+		const auth = resolved?.auth;
+		if (auth?.baseUrl && new URL(auth.baseUrl).origin !== DEEPSEEK_ORIGIN) return undefined;
+		return auth?.apiKey || undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+async function requireApiKey(registry: PiProviderRegistry | undefined, signal?: AbortSignal): Promise<string> {
+	const apiKey = (await resolvePiApiKey(registry)) ?? await resolveCredential({
 		provider: "DeepSeek",
 		configuredValue: loadConfig().deepseekApiKey,
 		environmentValue: process.env.DEEPSEEK_API_KEY,
@@ -75,8 +99,9 @@ async function requireApiKey(signal?: AbortSignal): Promise<string> {
 	if (!apiKey) {
 		throw new Error(
 			"DeepSeek API key not found. Either:\n" +
-			`  1. Create ${CONFIG_PATH} with { "deepseekApiKey": "your-key" }\n` +
-			"  2. Set DEEPSEEK_API_KEY environment variable\n" +
+			"  1. Sign in with /login deepseek (not used when deepseekBaseUrl points elsewhere)\n" +
+			`  2. Create ${CONFIG_PATH} with { "deepseekApiKey": "your-key" }\n` +
+			"  3. Set DEEPSEEK_API_KEY environment variable\n" +
 			"Get a key at https://platform.deepseek.com/api_keys",
 		);
 	}
@@ -97,8 +122,7 @@ function buildQuery(query: string, options: SearchOptions): string {
 	if (include.length > 0) parts.push(include.map(domain => `site:${domain}`).join(" OR "));
 	for (const domain of exclude) parts.push(`-site:${domain}`);
 	if (options.recencyFilter) {
-		const after = new Date(Date.now() - RECENCY_DAYS[options.recencyFilter] * 86_400_000).toISOString().slice(0, 10);
-		parts.push(`after:${after}`);
+		parts.push(`after:${recencyCutoff(options.recencyFilter).toISOString().slice(0, 10)}`);
 	}
 	const built = parts.join(" ");
 	const length = [...built].length;
@@ -209,13 +233,18 @@ function describeError(body: string): string {
 	return body;
 }
 
-export function isDeepSeekAvailable(): boolean {
+export async function isDeepSeekAvailable(registry?: PiProviderRegistry): Promise<boolean> {
+	if (await resolvePiApiKey(registry)) return true;
 	return hasCredentialSource({ provider: "DeepSeek", configuredValue: loadConfig().deepseekApiKey, environmentValue: process.env.DEEPSEEK_API_KEY });
 }
 
-export async function searchWithDeepSeek(query: string, options: DeepSeekSearchOptions = {}): Promise<SearchResponse> {
+export async function searchWithDeepSeek(
+	query: string,
+	options: DeepSeekSearchOptions = {},
+	registry?: PiProviderRegistry,
+): Promise<SearchResponse> {
 	const builtQuery = buildQuery(query, options);
-	const apiKey = await requireApiKey(options.signal);
+	const apiKey = await requireApiKey(registry, options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const activityId = activityMonitor.logStart({ type: "api", query });
 	const timeoutSignal = AbortSignal.timeout(SEARCH_TIMEOUT_MS);
@@ -308,7 +337,7 @@ export async function extractWithDeepSeek(
 	signal?: AbortSignal,
 	options: ExtractOptions = {},
 ): Promise<ExtractedContent | null> {
-	const apiKey = await requireApiKey(signal);
+	const apiKey = await requireApiKey(options.modelRegistry, signal);
 	const activityId = activityMonitor.logStart({ type: "fetch", url });
 	const timeoutMs = options.timeoutMs ?? FETCH_TIMEOUT_MS;
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);

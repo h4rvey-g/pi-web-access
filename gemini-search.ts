@@ -418,7 +418,7 @@ export interface FullSearchOptions extends SearchOptions {
 	extensionContext?: ExtensionContext;
 	/** Lets an explicit Gemini search ask the user to turn on browser cookie access. */
 	browserCookieConsent?: BrowserCookieConsent;
-	/** Forwarded to providers that understand them (category: Exa; objective: Exa, Parallel); ignored elsewhere. */
+	/** Forwarded to providers that understand them (category: Exa; objective: Exa, Parallel, Keenable); ignored elsewhere. */
 	category?: string;
 	objective?: string;
 }
@@ -539,7 +539,7 @@ function classifyProviderError(provider: ResolvedSearchProvider, err: unknown): 
 		kind = "auth";
 	} else if (/bad request|invalid request/.test(text)) {
 		kind = "invalid-request";
-	} else if (/invalid json|no parseable response|no parseable results|invalid response|returned empty response|no web_search_call/.test(text)) {
+	} else if (/invalid json|no parseable response|no parseable results|invalid response|returned empty response|no web_search_call|no answer or sources/.test(text)) {
 		kind = "invalid-response";
 	} else if (/temporar|service unavailable|server error/.test(text) || (openAIStreamError && /internal error|\bapi error|overloaded/.test(text))) {
 		kind = "transient";
@@ -595,7 +595,7 @@ async function searchWithResolvedProvider(
 	if (provider === "linkup") return { ...(await searchWithLinkup(query, options)), provider };
 	if (provider === "ninerouter") return { ...(await searchWithNineRouter(query, options)), provider };
 	if (provider === "cloudflare") return { ...(await searchWithCloudflare(query, options)), provider };
-	if (provider === "deepseek") return { ...(await searchWithDeepSeek(query, options)), provider };
+	if (provider === "deepseek") return { ...(await searchWithDeepSeek(query, options, options.extensionContext?.modelRegistry)), provider };
 	if (provider === "perplexity") return { ...(await searchWithPerplexity(query, options)), provider };
 	if (provider === "searxng") return { ...(await searchWithSearXNG(query, options)), provider };
 	if (provider === "degoog") return { ...(await searchWithDegoog(query, options)), provider };
@@ -660,7 +660,7 @@ async function isResolvedProviderAvailable(provider: ResolvedSearchProvider, opt
 	if (provider === "linkup") return isLinkupAvailable();
 	if (provider === "ninerouter") return isNineRouterAvailable();
 	if (provider === "cloudflare") return isCloudflareSearchAvailable();
-	if (provider === "deepseek") return isDeepSeekAvailable();
+	if (provider === "deepseek") return isDeepSeekAvailable(options.extensionContext?.modelRegistry);
 	if (provider === "perplexity") return isPerplexityAvailable();
 	if (provider === "searxng") return isSearXNGAvailable();
 	if (provider === "degoog") return isDegoogAvailable();
@@ -880,6 +880,11 @@ async function searchWithConfiguredRouting(
 				break;
 			}
 			const classified = classifyProviderError(provider, err);
+			// A key source that can't produce a key leaves the provider as unusable as a missing key, which the availability check above skips. A key the server rejects stays strict.
+			if (err instanceof CredentialResolutionError && err.category !== "oauth-credential-rejected" && callerOptions.signal?.aborted !== true) {
+				diagnostics.push(`${provider}: unavailable (${errorMessage(err)})`);
+				continue;
+			}
 			diagnostics.push(`${provider} [${classified.kind}]: ${errorMessage(err)}`);
 			if (!routing.fallbackOn.includes(classified.kind as SearchRoutingConfig["fallbackOn"][number])) {
 				throw classified;
@@ -1026,8 +1031,7 @@ async function searchWithGeminiApi(query: string, options: SearchOptions = {}): 
 		const results = await resolveGroundingChunks(metadata?.groundingChunks, options.signal);
 
 		if (!answer && results.length === 0) {
-			if (options.model !== undefined) throw new Error("Gemini API returned no answer or sources");
-			return null;
+			throw new Error("Gemini API returned no answer or sources");
 		}
 		return { answer, results };
 	} catch (err) {

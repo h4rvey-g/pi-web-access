@@ -5,7 +5,7 @@ import type { SearchOptions, SearchResponse } from "./perplexity.ts";
 import { formatSearchResultsAsAnswer } from "./search-answer-formatting.ts";
 import { normalizeSearchResultCount } from "./search-result-count-normalization.ts";
 import { redactCredential, resolveCredential } from "./credential-source.ts";
-import { fetchWithCredentialRedirects, getWebSearchConfigPath, resolveProviderApiUrl } from "./utils.ts";
+import { fetchWithCredentialRedirects, getWebSearchConfigPath, recencyCutoff, resolveProviderApiUrl } from "./utils.ts";
 
 const KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search";
 // Without a key the request goes to the public endpoint, which identifies the caller
@@ -16,12 +16,8 @@ const CONFIG_PATH = getWebSearchConfigPath();
 const SEARCH_TIMEOUT_MS = 30_000;
 const MAX_REQUEST_RESULTS = 50;
 const MAX_SNIPPET_CHARS = 500;
-const RECENCY_DAYS: Record<NonNullable<SearchOptions["recencyFilter"]>, number> = {
-	day: 1,
-	week: 7,
-	month: 30,
-	year: 365,
-};
+// Keenable counts the limit in code points after trimming and answers 400 above it.
+const MAX_OBJECTIVE_CODE_POINTS = 1000;
 
 interface WebSearchConfig {
 	keenableBaseUrl?: unknown;
@@ -100,10 +96,6 @@ function buildQuery(query: string, filters: DomainFilters, site: string | undefi
 	return parts.join(" ");
 }
 
-function publishedAfter(recency: NonNullable<SearchOptions["recencyFilter"]>): string {
-	return new Date(Date.now() - RECENCY_DAYS[recency] * 86_400_000).toISOString().slice(0, 10);
-}
-
 function text(value: unknown): string {
 	return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
@@ -128,19 +120,25 @@ export function isKeenableAvailable(): boolean {
 	return true;
 }
 
-export async function searchWithKeenable(query: string, options: SearchOptions = {}): Promise<SearchResponse> {
+interface KeenableSearchOptions extends SearchOptions {
+	objective?: string;
+}
+
+export async function searchWithKeenable(query: string, options: KeenableSearchOptions = {}): Promise<SearchResponse> {
 	const apiKey = await getApiKey(options.signal);
 	const numResults = normalizeSearchResultCount(options.numResults);
 	const filters = parseDomainFilter(options.domainFilter);
 	const site = filters.include.length === 1 ? filters.include[0] : undefined;
 	// Results are reapplied to the domain filters locally, so leave a little headroom.
 	const hasDomainClauses = filters.include.length > 1 || filters.exclude.length > 0;
+	const objective = [...(options.objective?.trim() ?? "")].slice(0, MAX_OBJECTIVE_CODE_POINTS).join("").trimEnd();
 	const body = {
 		query: buildQuery(query, filters, site),
 		max_results: hasDomainClauses ? Math.min(MAX_REQUEST_RESULTS, numResults + 5) : numResults,
 		snippet_max_length: MAX_SNIPPET_CHARS,
 		...(site ? { site } : {}),
-		...(options.recencyFilter ? { published_after: publishedAfter(options.recencyFilter) } : {}),
+		...(options.recencyFilter ? { published_after: recencyCutoff(options.recencyFilter).toISOString().slice(0, 10) } : {}),
+		...(objective ? { objective } : {}),
 	};
 	const headers: Record<string, string> = {
 		Accept: "application/json",
